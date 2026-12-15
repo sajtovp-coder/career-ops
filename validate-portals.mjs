@@ -231,6 +231,8 @@ export const PORTAL_TOP_LEVEL_KEYS = [
   'location_filter',
   'country_eligibility_filter',
   'salary_filter',
+  'require_published_salary',
+  'strict_employer_salary_only',
   'employment_type_filter',
   'workplace_filter',
   'experience_filter',
@@ -288,6 +290,12 @@ export async function validatePortalsConfig(config, { providerIds = new Set() } 
       typo.key,
       `unknown top-level key "${typo.key}" — did you mean "${typo.suggestion}"? The misspelled key is ignored, so the setting never applies`,
     );
+  }
+
+  for (const key of ['require_published_salary', 'strict_employer_salary_only']) {
+    if (config[key] !== undefined && typeof config[key] !== 'boolean') {
+      add(errors, key, 'must be a boolean when set');
+    }
   }
 
   if (config.title_filter !== undefined) {

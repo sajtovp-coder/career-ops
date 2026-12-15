@@ -32,7 +32,7 @@ import {
 import { loadRegistry, findInRegistry, classifySource, sourceBadge, successorFor } from './plugins/_registry.mjs';
 import { readLock, readLockForUpdate, writeLockEntry, removeLockEntry, hashPluginTree, consentSurface } from './plugins/_lock.mjs';
 import { installFromRepo, scaffoldNew, parseRepoArg } from './plugin-install.mjs';
-import { appendToPipeline, appendToScanHistory, PORTALS_PATH } from './scan.mjs';
+import { appendToPipeline, appendToScanHistory, PORTALS_PATH, publishedSalaryGate, requirePublishedSalary } from './scan.mjs';
 import { createAdmissionGate, formatSkipCounts } from './lib/admission-gate.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { canonicalJobKey } from './url-key.mjs';
@@ -173,8 +173,13 @@ export function admitPluginJobs(found, { id, jobPostings = false, pipelineUrls =
   // not one of them, so it comes back through plugin ingest as it does through
   // scan.mjs. A pending entry always is, and with no window every entry is.
   const pinned = new Set([...pipelineUrls].filter((url) => gate.isSeen({ url })));
-  const { admitted } = gate.partition(newPipelineJobs(found, pinned).map(j => ({ ...j, source: `plugin:${id}` })));
-  return { jobs: admitted, counts: gate.counts };
+  const { admitted: discovered } = gate.partition(newPipelineJobs(found, pinned).map(j => ({
+    ...j,
+    source: `plugin:${id}`,
+  })));
+  const { accepted, rejected } = publishedSalaryGate(discovered, requirePublishedSalary(config));
+  if (rejected.length) gate.counts.other = (gate.counts.other || 0) + rejected.length;
+  return { jobs: accepted, counts: gate.counts };
 }
 
 /** Frozen, read-only view of the user's tracker for `export` hooks. No file handle. */

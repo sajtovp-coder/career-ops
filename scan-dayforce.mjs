@@ -69,6 +69,8 @@ import { loadYaml } from './lib/yaml-document.mjs';
 import {
   appendToPipeline,
   appendToScanHistory,
+  requirePublishedSalary,
+  publishedSalaryGate,
   appendUnrecordedToScanHistory,
   BROWSER_PROCESS_ENV,
   DATA_ROOT as SCAN_DATA_ROOT,
@@ -715,8 +717,9 @@ async function main() {
   }
 
   if (!dryRun) {
-    if (newOffers.length > 0) await appendToPipeline(newOffers);
-    if (newOffers.length > 0) await appendToScanHistory(newOffers, date, 'added');
+    const salaryOffers = publishedSalaryGate(newOffers, requirePublishedSalary(config), { trustStructuredSalary: true }).accepted;
+    if (salaryOffers.length > 0) await appendToPipeline(salaryOffers);
+    if (salaryOffers.length > 0) await appendToScanHistory(salaryOffers, date, 'added');
     // Every run hands the same skipped postings back, so each is recorded
     // once per status, not once per run (#2695, as scan.mjs records its own).
     await appendUnrecordedToScanHistory(titleSkipped, date, 'skipped_title');

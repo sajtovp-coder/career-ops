@@ -144,8 +144,24 @@
  *                               case-insensitively. Consumed by scan.mjs's
  *                               salary_filter and rendered into pipeline.md's
  *                               compensation column via formatCompensation(); an
- *                               empty/absent value always passes the filter.
- *                               `adp-workforcenow.mjs` is another producer.
+ * @property {'published_extracted'|'employer_posted'|'aggregator_posted'|'AI_estimate'|'aggregator_estimate'|'missing'} [source]
+ *                               Provenance when known. AI-extracted values
+ *                               require an exact `evidence` quote in the offer
+ *                               text; estimated values are never admissible.
+ * @property {boolean} [providerField]
+ *                               Internal scan marker, set only immediately
+ *                               after a registered provider returns its direct
+ *                               listing salary field. Not supplied by AI or
+ *                               external plugin results.
+ * @property {boolean} [published] Explicit confirmation that the source field
+ *                               is an advertised figure. Omitted for trusted
+ *                               provider fields under the provider contract.
+ * @property {boolean} [publishedCapture] Internal serialization marker used
+ *                               only when the strict published-salary gate ran.
+ * @property {string} [sourceUrl] Page URL where the amount was displayed.
+ * @property {string} [evidence] Verbatim supporting excerpt, when available.
+ *                               Structured provider fields do not need a text
+ *                               excerpt to establish a published figure.
  * @property {string} [externalId] The ATS's own id for this POSTING, where the
  *                               source exposes one (`git grep -n externalId
  *                               providers/` lists the providers that set it).

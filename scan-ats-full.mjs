@@ -79,7 +79,7 @@ import join, { parseCompanySitemap } from './providers/join.mjs';
 import { loadWorkableFeed, WORKABLE_FEED_URL } from './providers/workable.mjs';
 import { openProviderIdCache, PROVIDER_ID_CACHE_DIR } from './provider-id-cache.mjs';
 import { decodeEntities } from './providers/_html-entities.mjs';
-import { buildTitleFilter, buildTitleFilterOverrides, buildTitleFilterWithOverrides, buildLocationFilter, buildContentFilterOrExit, matchedTitleKeywords, loadSeenUrls, scanHistoryPolicy, seenJobKey, appendToPipeline, appendToScanHistory, findBlacklistEntry, loadBlacklist, parseSinceDays, BROWSER_PROCESS_ENV, DATA_ROOT as SCAN_DATA_ROOT, PORTALS_PATH, PIPELINE_PATH, SCAN_HISTORY_PATH } from './scan.mjs';
+import { buildTitleFilter, buildTitleFilterOverrides, buildTitleFilterWithOverrides, buildLocationFilter, buildContentFilterOrExit, matchedTitleKeywords, loadSeenUrls, scanHistoryPolicy, seenJobKey, appendToPipeline, appendToScanHistory, findBlacklistEntry, loadBlacklist, parseSinceDays, BROWSER_PROCESS_ENV, DATA_ROOT as SCAN_DATA_ROOT, PORTALS_PATH, PIPELINE_PATH, SCAN_HISTORY_PATH, requirePublishedSalary, publishedSalaryGate } from './scan.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
 import { SEED_SOURCES, toPortalEntries } from './seeds/vc-portfolios.mjs';
@@ -2076,6 +2076,7 @@ async function main() {
           kept = filterBlacklistedOffers(newOffers.slice(), blacklist, {
             includeBlacklisted: opts.includeBlacklisted,
           }).offers;
+          kept = publishedSalaryGate(kept, requirePublishedSalary(config), { trustStructuredSalary: true }).accepted;
           // --liveness verifies before any write. This stop cannot run that check.
           if (!opts.dryRun && !opts.liveness && kept.length) {
             await appendToPipeline(kept);
@@ -2166,11 +2167,12 @@ async function main() {
           const kept = filterBlacklistedOffers(newOffers.slice(), blacklist, {
             includeBlacklisted: opts.includeBlacklisted,
           }).offers;
+          const salaryKept = publishedSalaryGate(kept, requirePublishedSalary(config), { trustStructuredSalary: true }).accepted;
           // --liveness verifies before any write; an unverified match stays in
           // the checkpoint's offers for the resumed run to verify.
-          if (!opts.dryRun && !opts.liveness && kept.length) {
-            await appendToPipeline(kept);
-            await appendToScanHistory(kept, date);
+          if (!opts.dryRun && !opts.liveness && salaryKept.length) {
+            await appendToPipeline(salaryKept);
+            await appendToScanHistory(salaryKept, date);
             saved = true;
           }
           const fate = saved ? 'saved to pipeline'
@@ -2698,9 +2700,10 @@ async function main() {
 
   // Persist (unless dry-run, or nothing to save).
   let saved = false;
-  if (offers.length && !opts.dryRun) {
-    await appendToPipeline(offers);
-    await appendToScanHistory(offers, date);
+  const salaryFilteredOffers = publishedSalaryGate(offers, requirePublishedSalary(config), { trustStructuredSalary: true }).accepted;
+  if (salaryFilteredOffers.length && !opts.dryRun) {
+    await appendToPipeline(salaryFilteredOffers);
+    await appendToScanHistory(salaryFilteredOffers, date);
     saved = true;
     log(`\nResults saved to ${PIPELINE_PATH} and data/scan-history.tsv`);
 

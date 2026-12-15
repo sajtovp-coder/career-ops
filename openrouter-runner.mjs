@@ -35,6 +35,7 @@ import { DEFAULT_USER_AGENT } from './user-agent.mjs';
 import { buildTitleFilter } from './title-keywords.mjs';
 import {
   appendToPipeline, appendToScanHistory, atomicWriteFile, BROWSER_PROCESS_ENV,
+  publishedSalaryGate, requirePublishedSalary,
 } from './scan.mjs';
 import { withPipelineLock } from './pipeline-lock.mjs';
 import { createAdmissionGate, formatSkipCounts } from './lib/admission-gate.mjs';
@@ -1052,7 +1053,8 @@ export async function addToPipeline(entries, config = {}, gate = createAdmission
     source: 'openrouter scan',
   }));
 
-  const { admitted } = gate.partition(offers);
+  const { admitted: discovered } = gate.partition(offers);
+  const { accepted: admitted } = publishedSalaryGate(discovered, requirePublishedSalary(config));
   const skipped = formatSkipCounts(gate.counts);
   if (skipped) console.log(`Skipped: ${skipped}`);
   if (admitted.length === 0) return 0;

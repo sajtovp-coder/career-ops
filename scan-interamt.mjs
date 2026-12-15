@@ -25,6 +25,8 @@ import { loadYaml } from './lib/yaml-document.mjs';
 import {
   appendToPipeline,
   appendToScanHistory,
+  requirePublishedSalary,
+  publishedSalaryGate,
   appendUnrecordedToScanHistory,
   atomicWriteFile,
   BROWSER_PROCESS_ENV,
@@ -403,8 +405,9 @@ async function main() {
         // same accumulated arrays plus new entries is safe — already-written
         // rows are simply skipped.
         if (!DRY_RUN) {
-          if (newOffers.length > 0) await appendToPipeline(newOffers);
-          if (newOffers.length > 0) await appendToScanHistory(newOffers, date, 'added');
+          const salaryOffers = publishedSalaryGate(newOffers, requirePublishedSalary(config), { trustStructuredSalary: true }).accepted;
+          if (salaryOffers.length > 0) await appendToPipeline(salaryOffers);
+          if (salaryOffers.length > 0) await appendToScanHistory(salaryOffers, date, 'added');
           await appendUnrecordedToScanHistory(titleSkipped, date, 'skipped_title');
           await appendUnrecordedToScanHistory(locationSkipped, date, 'skipped_location');
           await appendUnrecordedToScanHistory(dateSkipped, date, 'skipped_date');

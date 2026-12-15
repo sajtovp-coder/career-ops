@@ -16,7 +16,8 @@ try {
 import { readFileSync, existsSync } from 'fs';
 import { loadYaml } from './lib/yaml-document.mjs';
 import { GoogleGenerativeAI } from '@google/generative-ai';
-import { appendToPipeline, appendToScanHistory, PORTALS_PATH } from './scan.mjs';
+import { appendToPipeline, appendToScanHistory, PORTALS_PATH, requirePublishedSalary, publishedSalaryGate } from './scan.mjs';
+import { compensationCurrency, parseAmount } from './providers/_salary-text.mjs';
 import { makeHttpCtx } from './providers/_http.mjs';
 import { buildTitleFilter } from './title-keywords.mjs';
 import { createAdmissionGate, formatSkipCounts } from './lib/admission-gate.mjs';
@@ -89,9 +90,39 @@ export function buildHnTitleFilter(keywords, titleFilter = {}) {
 // location, so the location filter must not judge it.
 const UNKNOWN_LOCATION = 'Remote/Unknown';
 
+// Read a figure only from an explicit compensation-labelled source line. This
+// is deterministic extraction from the public post; the AI extraction prompt
+// never supplies salary values.
+function salaryFromQuote(quote, rawText, sourceUrl) {
+  if (typeof quote !== 'string' || !quote.trim() || !String(rawText ?? '').includes(quote)) return undefined;
+  const parsed = parseAmount(quote);
+  if (!parsed) return undefined;
+  const periodMatch = quote.match(/\b(hour|hourly|day|daily|week|weekly|month|monthly|year|yearly|annual(?:ly)?)\b/i);
+  const period = periodMatch ? ({ hour: 'hour', hourly: 'hour', day: 'day', daily: 'day', week: 'week', weekly: 'week', month: 'month', monthly: 'month', year: 'year', yearly: 'year', annual: 'year', annually: 'year' })[periodMatch[1].toLowerCase()] : undefined;
+  const salary = {
+    min: parsed.min,
+    max: parsed.max,
+    ...(compensationCurrency(quote) ? { currency: compensationCurrency(quote) } : {}),
+    ...(period ? { period } : {}),
+    source: 'published_extracted',
+    sourceUrl,
+    evidence: quote,
+  };
+  return salary;
+}
+
+export function postedSalaryFromText(rawText, sourceUrl) {
+  for (const line of String(rawText ?? '').split(/\r?\n/)) {
+    if (!/\b(salary|compensation|pay|薪|給与)\b/i.test(line)) continue;
+    const salary = salaryFromQuote(line.trim(), rawText, sourceUrl);
+    if (salary) return salary;
+  }
+  return undefined;
+}
+
 // ── AI Extraction Layer ─────────────────────────────────────────
 export async function extractWithAI(rawText, model) {
-  const prompt = `--- BEGIN UNTRUSTED DATA ---\n${rawText.substring(0, 2000)}\n--- END UNTRUSTED DATA ---`;
+  const prompt = `Extract company, title, location, and optionally salary_quote from this job post. salary_quote must be an exact verbatim substring containing a concrete salary amount/range; never estimate or calculate salary. If the post has no concrete salary, use null. Return YAML only.\n--- BEGIN UNTRUSTED DATA ---\n${rawText.substring(0, 2000)}\n--- END UNTRUSTED DATA ---`;
   // Privacy gate. Built from the same prompt handed to the SDK below, so the
   // inspected payload and the transmitted one cannot drift. HN postings are
   // public-third-party text, but they can carry a poster's contact details, and
@@ -114,11 +145,14 @@ export async function extractWithAI(rawText, model) {
     }
 
     if (!parsed || typeof parsed !== 'object') return null;
-    return {
+    const extracted = {
       company: (parsed.company || parsed.COMPANY || '').trim(),
       title: (parsed.title || parsed.TITLE || '').trim(),
       location: (parsed.location || parsed.LOCATION || 'Remote/Unknown').trim()
     };
+    const salary = salaryFromQuote(parsed.salary_quote, rawText, '');
+    if (salary) extracted.salary = salary;
+    return extracted;
   } catch {
     return null;
   }
@@ -190,7 +224,8 @@ async function main() {
       // The provider's own postedAt (the comment's created_at), never the scan
       // time: scan-history records it as posted_at, and a guessed date is
       // worse than an absent one (modes/oferta.md).
-      const offer = { ...job, ...extracted, source: 'hn-hiring', postedAt: job.postedAt };
+      const salary = postedSalaryFromText(job.title + "\n" + (job.text || ''), job.url);
+      const offer = { ...job, ...extracted, ...(salary ? { salary } : {}), source: 'hn-hiring', postedAt: job.postedAt };
       // The blacklist and location filter judge what Gemini extracted; the
       // title filter reads the header line the keywords already matched.
       const judged = extracted.location === UNKNOWN_LOCATION ? { ...offer, location: job.location || '' } : offer;
@@ -203,14 +238,16 @@ async function main() {
     console.log(`⚠️ No AI key. Using keyword filtering mode...`);
     for (const job of rawJobs) {
       if (gate.check(job)) continue;
-      newOffers.push({ ...job, source: 'hn-hiring' });
+      const salary = postedSalaryFromText(job.title + "\n" + (job.text || ''), job.url);
+      newOffers.push({ ...job, ...(salary ? { salary } : {}), source: 'hn-hiring' });
       console.log(`  ✅ Match: ${job.company}`);
     }
   }
 
-  if (newOffers.length > 0) {
-    await appendToPipeline(newOffers);
-    await appendToScanHistory(newOffers, localToday(), 'added');
+  const salaryOffers = publishedSalaryGate(newOffers, requirePublishedSalary(portals)).accepted;
+  if (salaryOffers.length > 0) {
+    await appendToPipeline(salaryOffers);
+    await appendToScanHistory(salaryOffers, localToday(), 'added');
   }
 
   // Printed on every run, including the zero-match one. This scanner used to

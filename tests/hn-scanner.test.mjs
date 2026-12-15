@@ -5,7 +5,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { extractWithAI } from '../scan-hn.mjs';
+import { extractWithAI, postedSalaryFromText } from '../scan-hn.mjs';
+import { publishedSalaryGate } from '../scan.mjs';
 import { describeSpawn } from './helpers/describe-spawn.mjs';
 import { PORTAL_TOP_LEVEL_KEYS, portalTopLevelTypos } from '../validate-portals.mjs';
 
@@ -55,6 +56,40 @@ test('Hacker News AI Extraction Logic', async (t) => {
     assert.strictEqual(res.company, '');
     assert.strictEqual(res.title, '');
     assert.strictEqual(res.location, 'Remote/Unknown');
+  });
+
+  await t.test('AI salary quote is accepted only when it exactly occurs in the source post', async () => {
+    const source = 'Stripe | Software Engineer | Remote\nCompensation: $150k per year';
+    const exact = await extractWithAI(source, {
+      generateContent: async () => ({ response: { text: () => 'company: Stripe\ntitle: Engineer\nlocation: Remote\nsalary_quote: "Compensation: $150k per year"' } }),
+    });
+    const accepted = publishedSalaryGate([{ ...exact, url: 'https://news.ycombinator.com/item?id=1', text: source }], true).accepted;
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0].salary.min, 150000);
+
+    const noQuote = await extractWithAI(source, {
+      generateContent: async () => ({ response: { text: () => 'company: Stripe\ntitle: Engineer\nlocation: Remote\nsalary: $300k' } }),
+    });
+    assert.equal(noQuote.salary, undefined, 'AI numeric fields without an exact quote are ignored');
+    assert.equal(publishedSalaryGate([{ ...noQuote, text: source }], true).rejected[0].salaryRejectionReason, 'salary_missing');
+
+    const inventedQuote = await extractWithAI(source, {
+      generateContent: async () => ({ response: { text: () => 'company: Stripe\ntitle: Engineer\nlocation: Remote\nsalary_quote: "Salary: $300k"' } }),
+    });
+    assert.equal(inventedQuote.salary, undefined, 'a quote absent from the source is rejected');
+    assert.equal(publishedSalaryGate([{ ...inventedQuote, text: source }], true).rejected[0].salaryRejectionReason, 'salary_missing');
+  });
+
+  await t.test('a published salary line in the original HN post is captured, while a post without salary has none', () => {
+    const source = 'Stripe | Software Engineer | Remote\nSalary: $150k-$180k per year';
+    const salary = postedSalaryFromText(source, 'https://news.ycombinator.com/item?id=2');
+    assert.deepEqual([salary.min, salary.max], [150000, 180000]);
+    assert.equal(salary.evidence, 'Salary: $150k-$180k per year');
+    assert.equal(publishedSalaryGate([{ text: source, url: 'https://news.ycombinator.com/item?id=2', salary }], true).accepted.length, 1);
+
+    const noSalaryText = 'Stripe | Software Engineer | Remote\nInteresting work on distributed systems';
+    assert.equal(postedSalaryFromText(noSalaryText, 'https://news.ycombinator.com/item?id=3'), undefined);
+    assert.equal(publishedSalaryGate([{ text: noSalaryText }], true).rejected[0].salaryRejectionReason, 'salary_missing');
   });
 });
 

@@ -338,6 +338,19 @@
 #   max: 0
 #   currency: "USD"
 
+# -- Require a published salary (optional) --
+# When true, include automatically scanned postings only when a concrete
+# amount/range is exposed by the listing's structured salary field or source
+# text. Any platform is acceptable; employer registration/ownership is not
+# checked. AI may extract a visible figure but must never estimate one. Currency,
+# period, source URL and text evidence are retained when available, not required.
+# The old strict_employer_salary_only key is a temporary alias. If both keys are
+# present, require_published_salary takes precedence, including when false.
+# salary_filter remains a separate range filter and keeps its existing behavior
+# when this gate is off. Rejections are logged in data/salary-filter-rejections.tsv.
+# require_published_salary: true
+# strict_employer_salary_only: true  # deprecated alias
+
 # -- Employment-type filter (optional) --
 # Keep only the employment types you want: full_time, part_time, contract,
 # temporary, internship. Applied right after the salary filter. It reads the

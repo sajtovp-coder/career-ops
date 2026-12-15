@@ -39,7 +39,7 @@ try {
 
 import { readFileSync, existsSync } from 'fs';
 import { loadYaml } from './lib/yaml-document.mjs';
-import { appendToPipeline, appendToScanHistory, PORTALS_PATH } from './scan.mjs';
+import { appendToPipeline, appendToScanHistory, PORTALS_PATH, requirePublishedSalary, publishedSalaryGate } from './scan.mjs';
 import { localToday } from './lib/local-today.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { printScanSummaryHeader } from './lib/scan-summary-marker.mjs';
@@ -555,9 +555,10 @@ async function main(args) {
   const errorCount = errors + configErrors.length;
 
   if (!dryRun) {
-    if (added.length > 0) {
-      await appendToPipeline(added);
-      await appendToScanHistory(added, localToday(), 'added');
+    const salaryAdded = publishedSalaryGate(added, requirePublishedSalary(portals), { trustStructuredSalary: true }).accepted;
+    if (salaryAdded.length > 0) {
+      await appendToPipeline(salaryAdded);
+      await appendToScanHistory(salaryAdded, localToday(), 'added');
     }
     await writeRunLog({ found, counts: gate.counts, newAdded: added.length, queries: searches.length, errors: errorCount });
   }

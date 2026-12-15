@@ -90,6 +90,7 @@ import { checkLivenessViaApi } from './liveness-api.mjs';
 import { robotsAllows } from './robots-check.mjs';
 import { resolveExperienceFilter, applyExperienceFilter } from './jd-years.mjs';
 import { normalizeEmploymentType, parseEmploymentTypeFilterConfig } from './providers/_employment-type.mjs';
+import { compensationCurrency, compensationPeriod, parseAmount } from './providers/_salary-text.mjs';
 
 const CODE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_ROOT = getCareerOpsRoot();
@@ -1645,6 +1646,69 @@ export function buildSalaryFilter(salaryFilter) {
     // Otherwise pass (overlap exists or no valid range to compare)
     return true;
   };
+}
+
+export function publishedSalaryRejectionReason(salary, { offer = {}, trustStructuredSalary = false } = {}) {
+  if (!salary) return 'salary_missing';
+  if (typeof salary === 'string') {
+    if (!trustStructuredSalary) return 'salary_provenance_unknown';
+    const period = /\b(?:per\s+|\/\s*)?(?:hour(?:ly)?|day(?:ly)?|week(?:ly)?|month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i;
+    return (parseAmount(salary) || parseAmount(salary.replace(period, ''))) ? null : 'salary_amount_missing';
+  }
+  if (salary.source === 'AI_estimate' || salary.source === 'aggregator_estimate' || salary.published === false) return 'salary_not_published';
+  if (salary.publication === 'unknown' || salary.source === 'missing') return 'salary_provenance_unknown';
+  if (salary.min == null && salary.max == null) return 'salary_amount_missing';
+  if (!Number.isFinite(salary.min ?? salary.max) || (salary.min != null && !Number.isFinite(salary.min)) || (salary.max != null && !Number.isFinite(salary.max))) return 'salary_amount_invalid';
+  if ((salary.providerField === true || salary.source === 'provider_field') && trustStructuredSalary) return null;
+  if (salary.source === 'published_extracted' && typeof salary.evidence === 'string' && salary.evidence.length > 0) {
+    const sourceText = [offer.text, offer.description, offer.sourceText].filter((value) => typeof value === 'string').join('\n');
+    return sourceText.includes(salary.evidence) ? null : 'salary_evidence_not_found';
+  }
+  return 'salary_provenance_unknown';
+}
+
+/** Resolve the new setting; the legacy key is used only when the new one is absent. */
+export function requirePublishedSalary(config = {}) {
+  return Object.hasOwn(config, 'require_published_salary')
+    ? config.require_published_salary === true
+    : config.strict_employer_salary_only === true;
+}
+
+/** Fail closed on missing, malformed, or explicitly estimated compensation. */
+export function publishedSalaryGate(offers, enabled, { trustStructuredSalary = false } = {}) {
+  if (!enabled) return { accepted: offers, rejected: [] };
+  const accepted = [];
+  const rejected = [];
+  for (let offer of offers) {
+    const reason = publishedSalaryRejectionReason(offer.salary, { offer, trustStructuredSalary });
+    if (reason) {
+      rejected.push({ ...offer, salaryRejectionReason: reason });
+      continue;
+    }
+    if (typeof offer.salary === 'string') {
+      const parsed = parseAmount(offer.salary) || parseAmount(offer.salary.replace(/\b(?:per\s+|\/\s*)?(?:hour(?:ly)?|day(?:ly)?|week(?:ly)?|month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i, ''));
+      const sourcePeriod = compensationPeriod(offer.salary);
+      const periodMap = { hourly: 'hour', daily: 'day', weekly: 'week', monthly: 'month', annual: 'year' };
+      offer = { ...offer, salary: {
+        min: parsed.min,
+        max: parsed.max,
+        currency: compensationCurrency(offer.salary) || undefined,
+        period: periodMap[sourcePeriod] || (sourcePeriod === 'yearly' ? 'year' : undefined),
+        source: 'provider_field',
+        sourceUrl: offer.url,
+        evidence: offer.salary,
+        publishedCapture: true,
+      } };
+    } else if (offer.salary && typeof offer.salary === 'object') {
+      offer = { ...offer, salary: {
+        ...offer.salary,
+        ...(!offer.salary.sourceUrl && typeof offer.url === 'string' ? { sourceUrl: offer.url } : {}),
+        publishedCapture: true,
+      } };
+    }
+    accepted.push(offer);
+  }
+  return { accepted, rejected };
 }
 
 // ── Workplace filter ────────────────────────────────────────────────
@@ -3910,6 +3974,17 @@ export function formatPipelineOffer(offer) {
   let line = base;
   if (compensation) line = `${base} | ${location} | ${compensation}`;
   else if (location) line = `${base} | ${location}`;
+  // Keep the advertised-pay provenance beside the rendered amount so the
+  // source URL and verbatim evidence survive the scanner-to-pipeline handoff.
+  if (offer.salary && typeof offer.salary === 'object' && offer.salary.publishedCapture === true) {
+    for (const [label, value] of [
+      ['salary_period', offer.salary.period],
+      ['salary_url', offer.salary.sourceUrl],
+      ['salary_evidence', offer.salary.evidence],
+    ]) {
+      if (typeof value === 'string' && value.trim()) line += ` | ${label}: ${sanitizeMarkdownField(value)}`;
+    }
+  }
   // Optional labeled posting-date segment (like note:) — keeps the positional
   // 1/3/4/5-column contract in modes/pipeline.md intact.
   const posted = postedAtIsoDate(offer.postedAt);
@@ -5402,6 +5477,7 @@ async function main() {
   // Derived by the same helper so the hint and the filter cannot disagree.
   const earlyStopSinceMs = resolveEarlyStopMs(effectiveAfter, config.max_posting_age_days);
   const salaryFilter = buildSalaryFilter(config.salary_filter);
+  const requireSalary = requirePublishedSalary(config);
   // A malformed block exits here, before any network call: a typo in `allow`
   // would otherwise drop every posting of the type it meant to keep.
   let employmentTypeFilter;
@@ -5708,6 +5784,7 @@ async function main() {
   let totalFilteredPostingAge = 0;
   let totalFilteredPostedDate = 0;
   let totalFilteredSalary = 0;
+  const salaryFilteredOffers = [];
   // Summary line and receipt total only, like totalFilteredDeclaredField:
   // scan-runs.tsv keeps its columns.
   let totalFilteredEmploymentType = 0;
@@ -5852,7 +5929,7 @@ async function main() {
     try {
       let jobs;
       try {
-        jobs = await provider.fetch(company, ctx);
+      jobs = await provider.fetch(company, ctx);
       } catch (parserErr) {
         if (provider.id !== 'local-parser') throw parserErr;
         const fallback = resolveProvider(company, providers, { skipIds: ['local-parser'] });
@@ -5869,6 +5946,13 @@ async function main() {
       if (!Array.isArray(jobs)) {
         throw new Error(`${provider.id}: fetch() did not return an array`);
       }
+      // Salary fields returned directly by a registered provider are covered
+      // by the provider contract: they must come from the listing's own salary
+      // field, never an AI estimate. Preserve this provenance through filters.
+      jobs = jobs.map((job) => job?.salary == null ? job : {
+        ...job,
+        salary: typeof job.salary === 'object' ? { ...job.salary, providerField: true } : job.salary,
+      });
       totalFound += jobs.length;
       // A provider that drops offers itself (for example through a `workplace`
       // setting) may report the counts on jobs.providerStats so they show in the
@@ -6020,7 +6104,19 @@ async function main() {
         if (!salaryFilter(job.salary)) {
           totalFilteredSalary++;
           st.other++;
+          if (!dryRun) salaryFilteredOffers.push({ ...job, source: sourceName, reason: 'salary_outside_configured_range' });
           continue;
+        }
+        if (requireSalary) {
+          const reason = publishedSalaryRejectionReason(job.salary);
+          if (reason) {
+            totalFilteredSalary++;
+            st.other++;
+            if (!dryRun) salaryFilteredOffers.push({ ...job, source: sourceName, reason });
+            continue;
+          }
+          const captured = publishedSalaryGate([job], true, { trustStructuredSalary: true }).accepted[0];
+          if (captured) job.salary = captured.salary;
         }
         if (!workplaceFilter(job.workplaceType)) {
           totalFilteredWorkplace++;
@@ -6383,6 +6479,15 @@ async function main() {
     if (newTitleRows.length > 0) await appendToScanHistory(newTitleRows, date, 'skipped_title');
     if (newLocationRows.length > 0) await appendToScanHistory(newLocationRows, date, 'skipped_location');
     if (newAgeRows.length > 0) await appendToScanHistory(newAgeRows, date, 'skipped_age');
+  }
+  if (!dryRun && salaryFilteredOffers.length > 0) {
+    const rejectionPath = path.join(DATA_ROOT, 'data/salary-filter-rejections.tsv');
+    const header = 'timestamp\tcompany\ttitle\turl\treason\n';
+    const existing = readIfExists(rejectionPath) || header;
+    const rows = salaryFilteredOffers.map(item => [date, item.company, item.title, item.url, item.reason]
+      .map(value => String(value ?? '').replace(/[\t\r\n]+/g, ' ')).join('\t')).join('\n');
+    mkdirSync(path.dirname(rejectionPath), { recursive: true });
+    atomicWriteFile(rejectionPath, `${existing.endsWith('\n') ? existing : `${existing}\n`}${rows}\n`);
   }
   // Pages that loaded but had no Apply control: recorded for visibility and
   // never added to pipeline.md. The row carries no dedup weight

@@ -90,7 +90,8 @@ import { checkLivenessViaApi } from './liveness-api.mjs';
 import { robotsAllows } from './robots-check.mjs';
 import { resolveExperienceFilter, applyExperienceFilter } from './jd-years.mjs';
 import { normalizeEmploymentType, parseEmploymentTypeFilterConfig } from './providers/_employment-type.mjs';
-import { compensationCurrency, compensationPeriod, parseAmount } from './providers/_salary-text.mjs';
+import { publishedSalaryGate, publishedSalaryRejectionReason, requirePublishedSalary } from './lib/published-salary.mjs';
+export { publishedSalaryGate, publishedSalaryRejectionReason, requirePublishedSalary };
 
 const CODE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_ROOT = getCareerOpsRoot();
@@ -1648,68 +1649,6 @@ export function buildSalaryFilter(salaryFilter) {
   };
 }
 
-export function publishedSalaryRejectionReason(salary, { offer = {}, trustStructuredSalary = false } = {}) {
-  if (!salary) return 'salary_missing';
-  if (typeof salary === 'string') {
-    if (!trustStructuredSalary) return 'salary_provenance_unknown';
-    const period = /\b(?:per\s+|\/\s*)?(?:hour(?:ly)?|day(?:ly)?|week(?:ly)?|month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i;
-    return (parseAmount(salary) || parseAmount(salary.replace(period, ''))) ? null : 'salary_amount_missing';
-  }
-  if (salary.source === 'AI_estimate' || salary.source === 'aggregator_estimate' || salary.published === false) return 'salary_not_published';
-  if (salary.publication === 'unknown' || salary.source === 'missing') return 'salary_provenance_unknown';
-  if (salary.min == null && salary.max == null) return 'salary_amount_missing';
-  if (!Number.isFinite(salary.min ?? salary.max) || (salary.min != null && !Number.isFinite(salary.min)) || (salary.max != null && !Number.isFinite(salary.max))) return 'salary_amount_invalid';
-  if ((salary.providerField === true || salary.source === 'provider_field') && trustStructuredSalary) return null;
-  if (salary.source === 'published_extracted' && typeof salary.evidence === 'string' && salary.evidence.length > 0) {
-    const sourceText = [offer.text, offer.description, offer.sourceText].filter((value) => typeof value === 'string').join('\n');
-    return sourceText.includes(salary.evidence) ? null : 'salary_evidence_not_found';
-  }
-  return 'salary_provenance_unknown';
-}
-
-/** Resolve the new setting; the legacy key is used only when the new one is absent. */
-export function requirePublishedSalary(config = {}) {
-  return Object.hasOwn(config, 'require_published_salary')
-    ? config.require_published_salary === true
-    : config.strict_employer_salary_only === true;
-}
-
-/** Fail closed on missing, malformed, or explicitly estimated compensation. */
-export function publishedSalaryGate(offers, enabled, { trustStructuredSalary = false } = {}) {
-  if (!enabled) return { accepted: offers, rejected: [] };
-  const accepted = [];
-  const rejected = [];
-  for (let offer of offers) {
-    const reason = publishedSalaryRejectionReason(offer.salary, { offer, trustStructuredSalary });
-    if (reason) {
-      rejected.push({ ...offer, salaryRejectionReason: reason });
-      continue;
-    }
-    if (typeof offer.salary === 'string') {
-      const parsed = parseAmount(offer.salary) || parseAmount(offer.salary.replace(/\b(?:per\s+|\/\s*)?(?:hour(?:ly)?|day(?:ly)?|week(?:ly)?|month(?:ly)?|year(?:ly)?|annual(?:ly)?)\b/i, ''));
-      const sourcePeriod = compensationPeriod(offer.salary);
-      const periodMap = { hourly: 'hour', daily: 'day', weekly: 'week', monthly: 'month', annual: 'year' };
-      offer = { ...offer, salary: {
-        min: parsed.min,
-        max: parsed.max,
-        currency: compensationCurrency(offer.salary) || undefined,
-        period: periodMap[sourcePeriod] || (sourcePeriod === 'yearly' ? 'year' : undefined),
-        source: 'provider_field',
-        sourceUrl: offer.url,
-        evidence: offer.salary,
-        publishedCapture: true,
-      } };
-    } else if (offer.salary && typeof offer.salary === 'object') {
-      offer = { ...offer, salary: {
-        ...offer.salary,
-        ...(!offer.salary.sourceUrl && typeof offer.url === 'string' ? { sourceUrl: offer.url } : {}),
-        publishedCapture: true,
-      } };
-    }
-    accepted.push(offer);
-  }
-  return { accepted, rejected };
-}
 
 // ── Workplace filter ────────────────────────────────────────────────
 // Optional. If `workplace_filter` is absent from portals.yml, all pass.
@@ -6108,15 +6047,16 @@ async function main() {
           continue;
         }
         if (requireSalary) {
-          const reason = publishedSalaryRejectionReason(job.salary);
-          if (reason) {
+          const gate = publishedSalaryGate([job], true, { trustStructuredSalary: true });
+          const captured = gate.accepted[0];
+          if (!captured) {
+            const reason = gate.rejected[0]?.salaryRejectionReason ?? 'salary_missing';
             totalFilteredSalary++;
             st.other++;
             if (!dryRun) salaryFilteredOffers.push({ ...job, source: sourceName, reason });
             continue;
           }
-          const captured = publishedSalaryGate([job], true, { trustStructuredSalary: true }).accepted[0];
-          if (captured) job.salary = captured.salary;
+          job.salary = captured.salary;
         }
         if (!workplaceFilter(job.workplaceType)) {
           totalFilteredWorkplace++;
